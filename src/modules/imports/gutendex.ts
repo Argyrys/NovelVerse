@@ -1,14 +1,14 @@
 /**
- * Gutendex (Project Gutenberg) import service.
+ * Public-domain catalog import (Project Gutenberg).
  *
- * Public-domain only: Gutendex serves the Project Gutenberg catalog and its
- * plain-text books, so importing full text is legal (unlike fanfic sources,
- * which stay metadata-only unless rights are confirmed).
+ * Two providers, one persistence path:
+ *  - Gutendex (https://gutendex.com) serves the Gutenberg catalog + text links.
+ *    Used by the admin import endpoints and tried first by the bootstrap.
+ *  - Direct gutenberg.org text downloads for a curated list of classics, as a
+ *    fallback when Gutendex is unreachable (it can be slow from some hosts).
  *
- * Used by:
- *  - POST /api/admin/import/gutendex        (single book, admin)
- *  - POST /api/admin/import/gutendex/sync   (bulk, admin)
- *  - the first-run catalog bootstrap on Render (see catalog/bootstrap.ts)
+ * Public-domain only: importing full text here is legal (unlike fanfic
+ * sources, which stay metadata-only unless rights are confirmed).
  */
 
 import { prisma } from "@/server/db/prisma";
@@ -34,6 +34,7 @@ import {
 export * from "./gutendex-text";
 
 export const GUTENDEX_BASE_URL = "https://gutendex.com";
+export const GUTENBERG_BASE_URL = "https://www.gutenberg.org";
 const IMPORT_USER_AGENT = "NovelVerse/1.0 (+https://novelverse.app; public-domain import)";
 const MAX_TEXT_BYTES = 20_000_000;
 
@@ -90,7 +91,7 @@ export async function fetchGutendexPopularBooks(
     if (sort) url.searchParams.set("sort", sort);
     url.searchParams.set("page", String(page));
 
-    const res = await fetchWithTimeout(url.toString(), fetchImpl);
+    const res = await fetchWithTimeout(url.toString(), fetchImpl, 30_000);
     if (!res.ok) throw new ApiError(502, "UPSTREAM_ERROR", `Gutendex listing failed (${res.status}).`);
     const data = (await res.json()) as GutendexListResponse;
     return data.results ?? [];
@@ -109,7 +110,7 @@ export async function fetchGutendexPopularBooks(
 }
 
 // ---------------------------------------------------------------------------
-// Persistence
+// Sources
 // ---------------------------------------------------------------------------
 
 export async function ensureGutendexSource() {
@@ -129,61 +130,60 @@ export async function ensureGutendexSource() {
   });
 }
 
-export type ImportGutendexBookOptions = {
-  gutendexId: number;
-  maxChapters?: number;
-  ownerId?: string | null;
-  userId?: string | null;
-  fetchImpl?: FetchLike;
-};
+export async function ensureGutenbergSource() {
+  return prisma.source.upsert({
+    where: { key: "gutenberg" },
+    update: {},
+    create: {
+      key: "gutenberg",
+      name: "Project Gutenberg",
+      baseUrl: GUTENBERG_BASE_URL,
+      adapter: "gutenberg",
+      status: "ACTIVE",
+      enabled: true,
+      attribution: "Project Gutenberg (public domain)",
+      rateLimitPerMinute: 30,
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------
 
 export type ImportGutendexBookResult = {
   novel: { id: string; slug: string; title: string };
   chaptersImported: number;
 };
 
-export async function importGutendexBook(
-  options: ImportGutendexBookOptions,
-): Promise<ImportGutendexBookResult> {
-  const { gutendexId, maxChapters = 60, ownerId = null, userId = null, fetchImpl = fetch } = options;
+type PersistBookInput = {
+  sourceId: string;
+  externalId: string;
+  title: string;
+  synopsis: string;
+  provenance: string;
+  language: string;
+  subjects: string[];
+  text: string;
+  maxChapters: number;
+  ownerId: string | null;
+  userId: string | null;
+  payload: Record<string, unknown>;
+};
 
-  const source = await ensureGutendexSource();
-  const existing = await prisma.sourceRecord.findUnique({
-    where: { sourceId_externalId_kind: { sourceId: source.id, externalId: String(gutendexId), kind: "novel" } },
-  });
-  if (existing) throw ApiError.conflict("This Gutendex book has already been imported.");
-
-  const book = await fetchGutendexBook(gutendexId, fetchImpl);
-  const textUrl = pickTextUrl(book.formats);
-  if (!textUrl) throw ApiError.badRequest("No plain-text format available for this book.");
-
-  const textRes = await fetchWithTimeout(textUrl, fetchImpl, 30_000);
-  if (!textRes.ok) {
-    throw new ApiError(502, "UPSTREAM_ERROR", `Could not download book text (${textRes.status}).`);
-  }
-  const text = await textRes.text();
-  if (text.length > MAX_TEXT_BYTES) throw ApiError.badRequest("Book text is too large to import.");
-
-  const raw = stripGutenbergBoilerplate(text);
+/** Shared write path: chapters, taxonomy, SourceRecord and ImportRecord. */
+async function persistImportedBook(input: PersistBookInput): Promise<ImportGutendexBookResult> {
+  const raw = stripGutenbergBoilerplate(input.text);
   if (raw.length < 500) throw ApiError.badRequest("Downloaded text is too small to import.");
 
-  const chapters = splitIntoChapters(raw, maxChapters);
+  const chapters = splitIntoChapters(raw, input.maxChapters);
   if (chapters.length === 0) throw ApiError.badRequest("Could not split book into chapters.");
 
-  const title = book.title.slice(0, 200);
+  const title = input.title.slice(0, 200);
   const slug = await uniqueNovelSlug(title);
-  const language = (book.languages?.[0] ?? "en").slice(0, 12);
-  const authorNames = (book.authors ?? []).map((author) => author.name).join(", ");
-  const synopsis = (
-    book.summaries?.[0] ??
-    `Public-domain work by ${authorNames || "Unknown author"}, imported from Project Gutenberg (Gutendex #${book.id}).`
-  ).slice(0, 2000);
 
   const knownGenres = await prisma.genre.findMany({ select: { id: true, slug: true } });
-  const { genreIds, tags } = matchGenres(
-    [...(book.subjects ?? []), ...(book.bookshelves ?? [])],
-    knownGenres,
-  );
+  const { genreIds, tags } = matchGenres(input.subjects, knownGenres);
 
   const chapterRows: Array<{
     number: number;
@@ -210,14 +210,14 @@ export async function importGutendexBook(
         data: {
           title,
           slug,
-          synopsis,
-          description: `Source: Project Gutenberg (Gutendex #${book.id}). Public domain. Authors: ${authorNames || "Unknown"}.`,
-          language,
+          synopsis: input.synopsis.slice(0, 2000),
+          description: input.provenance.slice(0, 5000),
+          language: input.language.slice(0, 12),
           origin: "AUTHORIZED_IMPORT",
           status: "ONGOING",
           visibility: "PUBLIC",
           publishedAt: now,
-          ownerId,
+          ownerId: input.ownerId,
           genres:
             genreIds.length > 0
               ? { create: genreIds.map((id) => ({ genre: { connect: { id } } })) }
@@ -253,28 +253,23 @@ export async function importGutendexBook(
 
       await tx.sourceRecord.create({
         data: {
-          sourceId: source.id,
-          externalId: String(book.id),
+          sourceId: input.sourceId,
+          externalId: input.externalId,
           kind: "novel",
-          payload: {
-            title: book.title,
-            authors: book.authors,
-            gutendexId: book.id,
-            subjects: (book.subjects ?? []).slice(0, 20),
-          },
+          payload: input.payload as object,
         },
       });
 
       await tx.importRecord.create({
         data: {
-          sourceId: source.id,
+          sourceId: input.sourceId,
           novelId: created.id,
-          userId,
+          userId: input.userId,
           type: "CONTENT",
           status: "COMPLETED",
           // Project Gutenberg texts are public domain.
           rightsConfirmed: true,
-          stats: { chaptersImported: chapterRows.length, gutendexId: book.id },
+          stats: { chaptersImported: chapterRows.length, externalId: input.externalId },
         },
       });
 
@@ -292,7 +287,93 @@ export async function importGutendexBook(
   };
 }
 
-export type SyncGutendexOptions = {
+// ---------------------------------------------------------------------------
+// Gutendex import
+// ---------------------------------------------------------------------------
+
+export type ImportGutendexBookOptions = {
+  gutendexId: number;
+  maxChapters?: number;
+  ownerId?: string | null;
+  userId?: string | null;
+  fetchImpl?: FetchLike;
+};
+
+export async function importGutendexBook(
+  options: ImportGutendexBookOptions,
+): Promise<ImportGutendexBookResult> {
+  const { gutendexId, maxChapters = 60, ownerId = null, userId = null, fetchImpl = fetch } = options;
+
+  const source = await ensureGutendexSource();
+  const existing = await prisma.sourceRecord.findUnique({
+    where: { sourceId_externalId_kind: { sourceId: source.id, externalId: String(gutendexId), kind: "novel" } },
+  });
+  if (existing) throw ApiError.conflict("This Gutendex book has already been imported.");
+
+  const book = await fetchGutendexBook(gutendexId, fetchImpl);
+  const textUrl = pickTextUrl(book.formats);
+  if (!textUrl) throw ApiError.badRequest("No plain-text format available for this book.");
+
+  const textRes = await fetchWithTimeout(textUrl, fetchImpl, 30_000);
+  if (!textRes.ok) {
+    throw new ApiError(502, "UPSTREAM_ERROR", `Could not download book text (${textRes.status}).`);
+  }
+  const text = await textRes.text();
+
+  const authorNames = (book.authors ?? []).map((author) => author.name).join(", ");
+  const synopsis =
+    book.summaries?.[0] ??
+    `Public-domain work by ${authorNames || "Unknown author"}, imported from Project Gutenberg (Gutendex #${book.id}).`;
+
+  return persistImportedBook({
+    sourceId: source.id,
+    externalId: String(book.id),
+    title: book.title,
+    synopsis,
+    provenance: `Source: Project Gutenberg (Gutendex #${book.id}). Public domain. Authors: ${authorNames || "Unknown"}.`,
+    language: book.languages?.[0] ?? "en",
+    subjects: [...(book.subjects ?? []), ...(book.bookshelves ?? [])],
+    text,
+    maxChapters,
+    ownerId,
+    userId,
+    payload: {
+      title: book.title,
+      authors: book.authors,
+      gutendexId: book.id,
+      subjects: (book.subjects ?? []).slice(0, 20),
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Direct Gutenberg fallback
+// ---------------------------------------------------------------------------
+
+export type CuratedGutenbergBook = {
+  id: number;
+  title: string;
+  author: string;
+  subjects: string[];
+};
+
+/** Classic public-domain novels, safe to import in the US/AU/EU. */
+export const CURATED_GUTENBERG_BOOKS: CuratedGutenbergBook[] = [
+  { id: 1342, title: "Pride and Prejudice", author: "Jane Austen", subjects: ["Romance", "Fiction", "Historical"] },
+  { id: 84, title: "Frankenstein; Or, The Modern Prometheus", author: "Mary Wollstonecraft Shelley", subjects: ["Horror", "Science Fiction"] },
+  { id: 2701, title: "Moby Dick; Or, The Whale", author: "Herman Melville", subjects: ["Adventure", "Fiction"] },
+  { id: 11, title: "Alice's Adventures in Wonderland", author: "Lewis Carroll", subjects: ["Fantasy", "Children's Fiction"] },
+  { id: 1661, title: "The Adventures of Sherlock Holmes", author: "Arthur Conan Doyle", subjects: ["Mystery", "Detective Fiction"] },
+  { id: 98, title: "A Tale of Two Cities", author: "Charles Dickens", subjects: ["Historical Fiction"] },
+  { id: 174, title: "The Picture of Dorian Gray", author: "Oscar Wilde", subjects: ["Horror", "Fiction"] },
+  { id: 345, title: "Dracula", author: "Bram Stoker", subjects: ["Horror", "Gothic Fiction"] },
+  { id: 36, title: "The War of the Worlds", author: "H. G. Wells", subjects: ["Science Fiction"] },
+  { id: 120, title: "Treasure Island", author: "Robert Louis Stevenson", subjects: ["Adventure"] },
+  { id: 16, title: "Peter Pan", author: "J. M. Barrie", subjects: ["Fantasy"] },
+  { id: 2600, title: "War and Peace", author: "Leo Tolstoy", subjects: ["Historical Fiction", "War"] },
+];
+
+export type ImportCatalogOptions = {
   limit?: number;
   maxChapters?: number;
   ownerId?: string | null;
@@ -301,12 +382,80 @@ export type SyncGutendexOptions = {
   delayMs?: number;
 };
 
-export type SyncGutendexResult = {
+export type ImportCatalogResult = {
   imported: number;
   skipped: number;
   failed: number;
   novelIds: string[];
 };
+
+/** Import the curated classics straight from gutenberg.org (no listing API). */
+export async function importCuratedGutenbergCatalog(
+  options: ImportCatalogOptions = {},
+): Promise<ImportCatalogResult> {
+  const limit = Math.min(Math.max(options.limit ?? 12, 1), CURATED_GUTENBERG_BOOKS.length);
+  const delayMs = options.delayMs ?? 500;
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const source = await ensureGutenbergSource();
+  const result: ImportCatalogResult = { imported: 0, skipped: 0, failed: 0, novelIds: [] };
+
+  for (const book of CURATED_GUTENBERG_BOOKS.slice(0, limit)) {
+    const externalId = String(book.id);
+    const existing = await prisma.sourceRecord.findUnique({
+      where: { sourceId_externalId_kind: { sourceId: source.id, externalId, kind: "novel" } },
+    });
+    if (existing) {
+      result.skipped += 1;
+      continue;
+    }
+
+    try {
+      const res = await fetchWithTimeout(`${GUTENBERG_BASE_URL}/ebooks/${book.id}.txt.utf-8`, fetchImpl, 30_000);
+      if (!res.ok) {
+        throw new ApiError(502, "UPSTREAM_ERROR", `Project Gutenberg responded ${res.status}.`);
+      }
+      const text = await res.text();
+      if (text.length > MAX_TEXT_BYTES) throw ApiError.badRequest("Book text is too large to import.");
+
+      const imported = await persistImportedBook({
+        sourceId: source.id,
+        externalId,
+        title: book.title,
+        synopsis: `Public-domain novel by ${book.author}, imported from Project Gutenberg (#${book.id}).`,
+        provenance: `Source: Project Gutenberg (#${book.id}). Public domain. Author: ${book.author}.`,
+        language: "en",
+        subjects: book.subjects,
+        text,
+        maxChapters: options.maxChapters ?? 40,
+        ownerId: options.ownerId ?? null,
+        userId: options.userId ?? null,
+        payload: { gutenbergId: book.id, title: book.title, author: book.author },
+      });
+
+      result.imported += 1;
+      result.novelIds.push(imported.novel.id);
+    } catch (err) {
+      result.failed += 1;
+      logger.warn("gutenberg_import_failed", {
+        gutenbergId: book.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (delayMs > 0) await sleep(delayMs);
+  }
+
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Gutendex bulk sync
+// ---------------------------------------------------------------------------
+
+export type SyncGutendexOptions = ImportCatalogOptions;
+
+export type SyncGutendexResult = ImportCatalogResult;
 
 /** Import up to `limit` popular public-domain books, tolerating failures. */
 export async function syncGutendexCatalog(

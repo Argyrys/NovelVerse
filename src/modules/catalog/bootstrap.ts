@@ -18,7 +18,11 @@ import { prisma } from "@/server/db/prisma";
 import { logger } from "@/server/observability/logger";
 import { slugify } from "@/lib/slug";
 import { GENRES, TAGS } from "@/modules/novels/taxonomy";
-import { syncGutendexCatalog } from "@/modules/imports/gutendex";
+import {
+  importCuratedGutenbergCatalog,
+  syncGutendexCatalog,
+  type ImportCatalogResult,
+} from "@/modules/imports/gutendex";
 
 let running = false;
 
@@ -74,7 +78,28 @@ export async function maybeBootstrapCatalog(env: NodeJS.ProcessEnv = process.env
     const parsed = Number.parseInt(env.BOOTSTRAP_CATALOG_LIMIT ?? "12", 10);
     const limit = Number.isFinite(parsed) ? Math.min(Math.max(parsed, 1), 50) : 12;
 
-    const result = await syncGutendexCatalog({ limit, maxChapters: 40, delayMs: 750 });
+    let result: ImportCatalogResult;
+    try {
+      result = await syncGutendexCatalog({ limit, maxChapters: 40, delayMs: 750 });
+    } catch (err) {
+      // Gutendex can be slow/unreachable from some hosts; fall through to
+      // the direct gutenberg.org fallback instead of giving up.
+      logger.warn("gutendex_bootstrap_failed", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      result = { imported: 0, skipped: 0, failed: 0, novelIds: [] };
+    }
+
+    if (result.imported === 0 && result.skipped === 0) {
+      const fallback = await importCuratedGutenbergCatalog({ limit, maxChapters: 40, delayMs: 750 });
+      result = {
+        imported: fallback.imported,
+        skipped: fallback.skipped,
+        failed: result.failed + fallback.failed,
+        novelIds: fallback.novelIds,
+      };
+    }
+
     logger.info("catalog_bootstrap_complete", {
       imported: result.imported,
       skipped: result.skipped,
