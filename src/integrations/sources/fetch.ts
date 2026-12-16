@@ -61,6 +61,9 @@ export type FetchHtmlOptions = {
   allowedHosts: ReadonlySet<string>;
   /** Extra request headers (adapter-specific cookies, accept overrides, ...). */
   headers?: Record<string, string>;
+  /** Defaults to GET. JSON APIs sometimes need POST. */
+  method?: string;
+  body?: string;
   maxBytes?: number;
   maxRedirects?: number;
 };
@@ -79,6 +82,8 @@ export async function fetchHtmlPage(
     assertAllowedUrl(current, options.allowedHosts);
 
     const response = await ctx.fetch(current.toString(), {
+      method: options.method ?? "GET",
+      body: options.body,
       headers: {
         "user-agent": ctx.userAgent ?? DEFAULT_USER_AGENT,
         accept: "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
