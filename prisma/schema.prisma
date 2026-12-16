@@ -1,0 +1,1177 @@
+// ---------------------------------------------------------------------------
+// NovelVerse — Prisma schema
+// PostgreSQL · UUID primary keys · referential integrity · soft deletion where
+// appropriate · timestamps on every table.
+//
+// Content separation rules (see README "Architectural decisions"):
+//   * ORIGINAL / LICENSED / AUTHORIZED_IMPORT content is stored in `Chapter`.
+//   * EXTERNAL_REFERENCE novels never store third-party chapter text — only
+//     metadata plus a link back to the source (`SourceRecord` / `NovelSource`).
+//   * Translations live in `ChapterTranslation` and can never overwrite the
+//     original `Chapter.content`.
+// ---------------------------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Users, roles, settings
+// ---------------------------------------------------------------------------
+
+enum UserRole {
+  GUEST
+  READER
+  AUTHOR
+  TRANSLATOR
+  MODERATOR
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+model User {
+  id            String     @id @default(uuid())
+  name          String
+  email         String     @unique
+  emailVerified Boolean    @default(false)
+  image         String?
+  username      String?    @unique
+  role          UserRole   @default(READER)
+  status        UserStatus @default(ACTIVE)
+  bio           String?
+  bannedAt      DateTime?
+  lastLoginAt   DateTime?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  deletedAt     DateTime?
+
+  profile            UserProfile?
+  settings           UserSettings?
+  author             Author?
+  sessions           Session[]
+  accounts           Account[]
+  readingProgress    ReadingProgress[]
+  bookmarks          Bookmark[]
+  readingLists       ReadingList[]
+  reviews            Review[]
+  comments           Comment[]
+  reactions          Reaction[]
+  follows            Follow[]
+  notifications      Notification[]
+  reportsFiled       Report[]            @relation("ReportReporter")
+  reportsAssigned    Report[]            @relation("ReportAssignee")
+  moderationActions  ModerationAction[]
+  handledTakedowns   TakedownRequest[]
+  subscriptions      Subscription[]
+  transactions       Transaction[]
+  auditLogs          AuditLog[]
+  chaptersCreated    Chapter[]           @relation("ChapterCreator")
+  chapterVersions    ChapterVersion[]
+  translations       Translation[]
+  translationReviews TranslationReview[]
+}
+
+model UserProfile {
+  id          String   @id @default(uuid())
+  userId      String   @unique
+  displayName String?
+  avatarUrl   String?
+  bannerUrl   String?
+  location    String?
+  website     String?
+  socials     Json?
+  joinedAt    DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model UserSettings {
+  id                     String   @id @default(uuid())
+  userId                 String   @unique
+  locale                 String   @default("en")
+  theme                  String   @default("dark")
+  fontSize               Int      @default(18)
+  fontFamily             String   @default("serif")
+  lineHeight             Float    @default(1.75)
+  readingWidth           Int      @default(680)
+  defaultTranslationType String   @default("ORIGINAL")
+  emailNotifications     Boolean  @default(true)
+  pushNotifications      Boolean  @default(true)
+  updatedAt              DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// Better Auth core tables -----------------------------------------------------
+
+model Session {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Account {
+  id                    String    @id @default(uuid())
+  accountId             String
+  providerId            String
+  userId                String
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model Verification {
+  id         String   @id @default(uuid())
+  identifier String
+  value      String
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@index([identifier])
+}
+
+model Permission {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  description String
+  category    String   @default("general")
+  createdAt   DateTime @default(now())
+
+  roles RolePermission[]
+}
+
+model RolePermission {
+  id           String   @id @default(uuid())
+  role         UserRole
+  permissionId String
+  createdAt    DateTime @default(now())
+
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([role, permissionId])
+  @@index([role])
+}
+
+// ---------------------------------------------------------------------------
+// Authors
+// ---------------------------------------------------------------------------
+
+model Author {
+  id            String    @id @default(uuid())
+  userId        String    @unique
+  penName       String
+  slug          String    @unique
+  bio           String?
+  avatarUrl     String?
+  bannerUrl     String?
+  website       String?
+  verified      Boolean   @default(false)
+  followerCount Int       @default(0)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  deletedAt     DateTime?
+
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  novels   Novel[]
+  credits  NovelAuthor[]
+  earnings AuthorEarning[]
+  payouts  PayoutRecord[]
+}
+
+// ---------------------------------------------------------------------------
+// Novels, catalog and taxonomy
+// ---------------------------------------------------------------------------
+
+enum NovelOrigin {
+  ORIGINAL
+  LICENSED
+  EXTERNAL_REFERENCE
+  AUTHORIZED_IMPORT
+}
+
+enum NovelStatus {
+  DRAFT
+  ONGOING
+  COMPLETED
+  HIATUS
+  DROPPED
+}
+
+enum NovelVisibility {
+  PUBLIC
+  UNLISTED
+  PRIVATE
+}
+
+model Novel {
+  id               String          @id @default(uuid())
+  title            String
+  slug             String          @unique
+  altTitle         String?
+  synopsis         String
+  description      String?
+  coverUrl         String?
+  origin           NovelOrigin     @default(ORIGINAL)
+  status           NovelStatus     @default(DRAFT)
+  visibility       NovelVisibility @default(PUBLIC)
+  language         String          @default("en")
+  originalLanguage String?
+  isAdult          Boolean         @default(false)
+  sourceUrl        String? // canonical link for EXTERNAL_REFERENCE novels
+  ratingAvg        Float           @default(0)
+  ratingCount      Int             @default(0)
+  viewCount        Int             @default(0)
+  bookmarkCount    Int             @default(0)
+  commentCount     Int             @default(0)
+  chapterCount     Int             @default(0)
+  wordCount        Int             @default(0)
+  dailyViews       Int             @default(0)
+  weeklyViews      Int             @default(0)
+  trendingScore    Float           @default(0)
+  ownerId          String? // owning author (ORIGINAL / LICENSED publishing)
+  publishedAt      DateTime?
+  completedAt      DateTime?
+  lastChapterAt    DateTime?
+  indexedAt        DateTime?
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
+  deletedAt        DateTime?
+
+  owner        Author?           @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  genres       NovelGenre[]
+  tags         NovelTag[]
+  credits      NovelAuthor[]
+  chapters     Chapter[]
+  reviews      Review[]
+  comments     Comment[]
+  bookmarks    Bookmark[]
+  progress     ReadingProgress[]
+  sources      NovelSource[]
+  rights       ContentRight[]
+  translations Translation[]
+  takedowns    TakedownRequest[]
+  lists        ReadingListItem[]
+
+  @@index([status, visibility])
+  @@index([trendingScore(sort: Desc)])
+  @@index([lastChapterAt(sort: Desc)])
+  @@index([publishedAt(sort: Desc)])
+  @@index([ratingAvg(sort: Desc)])
+  @@index([ownerId])
+}
+
+model NovelAuthor {
+  id       String @id @default(uuid())
+  novelId  String
+  authorId String
+  role     String @default("AUTHOR") // AUTHOR | TRANSLATOR | ILLUSTRATOR | EDITOR
+  order    Int    @default(0)
+
+  novel  Novel  @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  author Author @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@unique([novelId, authorId, role])
+  @@index([authorId])
+}
+
+model Genre {
+  id          String   @id @default(uuid())
+  name        String   @unique
+  slug        String   @unique
+  description String?
+  color       String? // hex accent for genre chips
+  icon        String?
+  order       Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  novels NovelGenre[]
+}
+
+model NovelGenre {
+  novelId String
+  genreId String
+
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  genre Genre @relation(fields: [genreId], references: [id], onDelete: Cascade)
+
+  @@id([novelId, genreId])
+  @@index([genreId])
+}
+
+model Tag {
+  id        String   @id @default(uuid())
+  name      String   @unique
+  slug      String   @unique
+  createdAt DateTime @default(now())
+
+  novels NovelTag[]
+}
+
+model NovelTag {
+  novelId String
+  tagId   String
+
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  tag   Tag   @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@id([novelId, tagId])
+  @@index([tagId])
+}
+
+// ---------------------------------------------------------------------------
+// Aggregation sources (authorized integrations only)
+// ---------------------------------------------------------------------------
+
+enum SourceStatus {
+  ACTIVE
+  DEGRADED
+  DISABLED
+  UNVERIFIED
+}
+
+enum SourceCapability {
+  METADATA
+  SEARCH
+  CHAPTER_LISTING
+  FULL_TEXT
+}
+
+enum SyncStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+model Source {
+  id                 String       @id @default(uuid())
+  key                String       @unique
+  name               String
+  baseUrl            String
+  adapter            String // adapter id in src/integrations/sources/adapters
+  status             SourceStatus @default(UNVERIFIED)
+  tosUrl             String?
+  docsUrl            String?
+  attribution        String?
+  rateLimitPerMinute Int          @default(30)
+  enabled            Boolean      @default(false)
+  lastCheckedAt      DateTime?
+  lastSyncAt         DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+
+  permissions SourcePermission[]
+  syncJobs    SourceSyncJob[]
+  records     SourceRecord[]
+  imports     ImportRecord[]
+  novelLinks  NovelSource[]
+
+  @@index([status, enabled])
+}
+
+model SourcePermission {
+  id          String           @id @default(uuid())
+  sourceId    String
+  capability  SourceCapability
+  granted     Boolean          @default(false)
+  grantedBy   String?
+  grantedAt   DateTime?
+  evidenceUrl String?
+  notes       String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, capability])
+}
+
+model SourceSyncJob {
+  id         String     @id @default(uuid())
+  sourceId   String
+  type       String // metadata | search | chapter_list
+  status     SyncStatus @default(PENDING)
+  cursor     String?
+  stats      Json?
+  error      String?
+  startedAt  DateTime?
+  finishedAt DateTime?
+  createdAt  DateTime   @default(now())
+
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId, status])
+  @@index([createdAt(sort: Desc)])
+}
+
+model SourceRecord {
+  id          String   @id @default(uuid())
+  sourceId    String
+  externalId  String
+  kind        String // novel | author | chapter_list
+  payload     Json // metadata only — never full copyrighted chapter text
+  contentHash String?
+  fetchedAt   DateTime @default(now())
+
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, externalId, kind])
+  @@index([fetchedAt(sort: Desc)])
+}
+
+model NovelSource {
+  id            String    @id @default(uuid())
+  novelId       String
+  sourceId      String
+  sourceNovelId String
+  sourceUrl     String
+  attribution   String?
+  permissionKey String? // snapshot of the permission state at import time
+  lastSyncedAt  DateTime?
+  createdAt     DateTime  @default(now())
+
+  novel  Novel  @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, sourceNovelId])
+  @@index([novelId])
+}
+
+enum ImportType {
+  METADATA_ONLY
+  CHAPTER_LIST
+  CONTENT
+}
+
+enum ImportStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  COMPLETED
+  FAILED
+}
+
+model ImportRecord {
+  id              String       @id @default(uuid())
+  sourceId        String
+  novelId         String?
+  userId          String?
+  type            ImportType   @default(METADATA_ONLY)
+  status          ImportStatus @default(PENDING)
+  rightsConfirmed Boolean      @default(false)
+  stats           Json?
+  error           String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  source Source @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@index([sourceId, status])
+  @@index([status, createdAt(sort: Desc)])
+}
+
+model ContentRight {
+  id         String    @id @default(uuid())
+  novelId    String
+  holder     String
+  type       String // LICENSE | PUBLIC_DOMAIN | AUTHOR_OWNED | SOURCE_PERMISSION
+  scope      String? // e.g. "worldwide, digital"
+  licenseUrl String?
+  notes      String?
+  verifiedAt DateTime?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+
+  @@index([novelId])
+}
+
+// ---------------------------------------------------------------------------
+// Chapters
+// ---------------------------------------------------------------------------
+
+enum ChapterStatus {
+  DRAFT
+  SCHEDULED
+  PUBLISHED
+  REMOVED
+}
+
+model Chapter {
+  id          String        @id @default(uuid())
+  novelId     String
+  number      Int
+  volume      Int?
+  title       String
+  slug        String
+  content     String        @default("")
+  wordCount   Int           @default(0)
+  status      ChapterStatus @default(DRAFT)
+  isPreview   Boolean       @default(false) // public preview for locked novels
+  version     Int           @default(1)
+  createdById String?
+  scheduledAt DateTime?
+  publishedAt DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+  deletedAt   DateTime?
+
+  novel        Novel                @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  createdBy    User?                @relation("ChapterCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  versions     ChapterVersion[]
+  translations ChapterTranslation[]
+  comments     Comment[]
+  progress     ReadingProgress[]
+
+  @@unique([novelId, number])
+  @@index([novelId, status])
+  @@index([status, scheduledAt])
+  @@index([novelId, publishedAt])
+}
+
+model ChapterVersion {
+  id         String   @id @default(uuid())
+  chapterId  String
+  version    Int
+  title      String
+  content    String
+  wordCount  Int      @default(0)
+  note       String?
+  editedById String?
+  createdAt  DateTime @default(now())
+
+  chapter  Chapter @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+  editedBy User?   @relation(fields: [editedById], references: [id], onDelete: SetNull)
+
+  @@unique([chapterId, version])
+}
+
+// ---------------------------------------------------------------------------
+// Translation engine
+// ---------------------------------------------------------------------------
+
+enum TranslationType {
+  MACHINE
+  HUMAN
+  ORIGINAL
+}
+
+enum TranslationStatus {
+  DRAFT
+  IN_PROGRESS
+  IN_REVIEW
+  APPROVED
+  PUBLISHED
+  REJECTED
+}
+
+enum JobStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+}
+
+model TranslationProvider {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  name      String
+  type      String   @default("machine")
+  enabled   Boolean  @default(false)
+  config    Json? // non-secret configuration only
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  jobs         TranslationJob[]
+  translations Translation[]
+
+  @@index([enabled])
+}
+
+model Translation {
+  id             String            @id @default(uuid())
+  novelId        String
+  title          String
+  sourceLanguage String
+  targetLanguage String
+  type           TranslationType   @default(MACHINE)
+  status         TranslationStatus @default(DRAFT)
+  providerId     String?
+  glossaryId     String?
+  createdById    String?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  novel      Novel                 @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  provider   TranslationProvider?  @relation(fields: [providerId], references: [id], onDelete: SetNull)
+  createdBy  User?                 @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  chapters   ChapterTranslation[]
+  jobs       TranslationJob[]
+  glossaries TranslationGlossary[]
+
+  @@index([novelId, targetLanguage])
+  @@index([status])
+}
+
+model ChapterTranslation {
+  id            String            @id @default(uuid())
+  chapterId     String
+  translationId String
+  title         String
+  content       String            @default("")
+  wordCount     Int               @default(0)
+  language      String
+  status        TranslationStatus @default(DRAFT)
+  provider      String? // provider key or "human"
+  version       Int               @default(1)
+  createdById   String?
+  reviewedById  String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  chapter     Chapter             @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+  translation Translation         @relation(fields: [translationId], references: [id], onDelete: Cascade)
+  reviews     TranslationReview[]
+
+  @@unique([chapterId, translationId])
+  @@index([translationId, status])
+}
+
+model TranslationJob {
+  id             String    @id @default(uuid())
+  translationId  String
+  providerId     String?
+  chapterIds     String[]
+  idempotencyKey String    @unique
+  status         JobStatus @default(QUEUED)
+  attempts       Int       @default(0)
+  error          String?
+  stats          Json?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  translation Translation          @relation(fields: [translationId], references: [id], onDelete: Cascade)
+  provider    TranslationProvider? @relation(fields: [providerId], references: [id], onDelete: SetNull)
+
+  @@index([translationId, status])
+  @@index([status, createdAt(sort: Desc)])
+}
+
+model TranslationGlossary {
+  id            String   @id @default(uuid())
+  translationId String?
+  novelId       String?
+  name          String
+  entries       Json     @default("[]") // [{ source, target, note }]
+  createdById   String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  translation Translation? @relation(fields: [translationId], references: [id], onDelete: Cascade)
+
+  @@index([novelId])
+}
+
+model TranslationReview {
+  id                   String            @id @default(uuid())
+  chapterTranslationId String
+  reviewerId           String
+  status               TranslationStatus @default(IN_REVIEW)
+  comment              String?
+  score                Int?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  chapterTranslation ChapterTranslation @relation(fields: [chapterTranslationId], references: [id], onDelete: Cascade)
+  reviewer           User               @relation(fields: [reviewerId], references: [id], onDelete: Cascade)
+
+  @@index([chapterTranslationId])
+  @@index([reviewerId])
+}
+
+// ---------------------------------------------------------------------------
+// Reading: progress, bookmarks, lists
+// ---------------------------------------------------------------------------
+
+model ReadingProgress {
+  id         String   @id @default(uuid())
+  userId     String
+  novelId    String
+  chapterId  String
+  percentage Float    @default(0)
+  position   Int      @default(0) // scroll offset in px
+  completed  Boolean  @default(false)
+  updatedAt  DateTime @updatedAt
+  createdAt  DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  novel   Novel   @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  chapter Chapter @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, novelId])
+  @@index([userId, updatedAt(sort: Desc)])
+}
+
+model Bookmark {
+  id        String   @id @default(uuid())
+  userId    String
+  novelId   String
+  note      String?
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, novelId])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+enum ListVisibility {
+  PUBLIC
+  PRIVATE
+  UNLISTED
+}
+
+model ReadingList {
+  id          String         @id @default(uuid())
+  userId      String
+  name        String
+  slug        String
+  description String?
+  visibility  ListVisibility @default(PRIVATE)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+  deletedAt   DateTime?
+
+  user  User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items ReadingListItem[]
+
+  @@unique([userId, slug])
+  @@index([userId, updatedAt(sort: Desc)])
+}
+
+model ReadingListItem {
+  id      String   @id @default(uuid())
+  listId  String
+  novelId String
+  order   Int      @default(0)
+  addedAt DateTime @default(now())
+
+  list  ReadingList @relation(fields: [listId], references: [id], onDelete: Cascade)
+  novel Novel       @relation(fields: [novelId], references: [id], onDelete: Cascade)
+
+  @@unique([listId, novelId])
+  @@index([novelId])
+}
+
+// ---------------------------------------------------------------------------
+// Community: reviews, comments, reactions, follows, notifications
+// ---------------------------------------------------------------------------
+
+model Review {
+  id        String    @id @default(uuid())
+  novelId   String
+  userId    String
+  rating    Int
+  title     String?
+  body      String?
+  status    String    @default("VISIBLE") // VISIBLE | HIDDEN | REMOVED
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  novel Novel @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([novelId, userId])
+  @@index([novelId, createdAt(sort: Desc)])
+  @@index([userId])
+}
+
+model Comment {
+  id        String    @id @default(uuid())
+  chapterId String?
+  novelId   String?
+  userId    String
+  parentId  String?
+  body      String
+  status    String    @default("VISIBLE")
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  chapter Chapter?  @relation(fields: [chapterId], references: [id], onDelete: Cascade)
+  novel   Novel?    @relation(fields: [novelId], references: [id], onDelete: Cascade)
+  user    User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parent  Comment?  @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies Comment[] @relation("CommentReplies")
+
+  @@index([chapterId, createdAt])
+  @@index([novelId, createdAt])
+  @@index([userId])
+}
+
+enum ReactionTarget {
+  NOVEL
+  CHAPTER
+  REVIEW
+  COMMENT
+}
+
+enum ReactionType {
+  LIKE
+  LOVE
+  INSIGHTFUL
+  FUNNY
+}
+
+model Reaction {
+  id         String         @id @default(uuid())
+  userId     String
+  targetType ReactionTarget
+  targetId   String
+  type       ReactionType   @default(LIKE)
+  createdAt  DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, targetType, targetId])
+  @@index([targetType, targetId])
+}
+
+enum FollowTarget {
+  AUTHOR
+  NOVEL
+  USER
+}
+
+model Follow {
+  id         String       @id @default(uuid())
+  userId     String
+  targetType FollowTarget
+  targetId   String
+  createdAt  DateTime     @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, targetType, targetId])
+  @@index([targetType, targetId])
+}
+
+enum NotificationType {
+  CHAPTER_PUBLISHED
+  NOVEL_UPDATED
+  AUTHOR_UPDATE
+  SYSTEM
+  REVIEW_REPLY
+  REPORT_RESOLVED
+  TRANSLATION_READY
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  type      NotificationType @default(SYSTEM)
+  title     String
+  body      String?
+  data      Json?
+  href      String?
+  readAt    DateTime?
+  createdAt DateTime         @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+// ---------------------------------------------------------------------------
+// Moderation, reports, takedowns, audit
+// ---------------------------------------------------------------------------
+
+enum ReportStatus {
+  OPEN
+  REVIEWING
+  RESOLVED
+  DISMISSED
+}
+
+enum ReportTarget {
+  NOVEL
+  CHAPTER
+  REVIEW
+  COMMENT
+  USER
+  TRANSLATION
+}
+
+model Report {
+  id           String       @id @default(uuid())
+  reporterId   String?
+  targetType   ReportTarget
+  targetId     String
+  reason       String
+  details      String?
+  status       ReportStatus @default(OPEN)
+  assignedToId String?
+  resolution   String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  resolvedAt   DateTime?
+
+  reporter   User? @relation("ReportReporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  assignedTo User? @relation("ReportAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([targetType, targetId])
+}
+
+enum ModerationTarget {
+  USER
+  NOVEL
+  CHAPTER
+  REVIEW
+  COMMENT
+}
+
+enum ModerationActionType {
+  WARN
+  HIDE
+  DELETE
+  RESTORE
+  BAN
+  UNBAN
+  LOCK
+  UNLOCK
+}
+
+model ModerationAction {
+  id          String               @id @default(uuid())
+  moderatorId String
+  targetType  ModerationTarget
+  targetId    String
+  action      ModerationActionType
+  reason      String?
+  notes       String?
+  metadata    Json?
+  createdAt   DateTime             @default(now())
+
+  moderator User @relation(fields: [moderatorId], references: [id], onDelete: Cascade)
+
+  @@index([targetType, targetId])
+  @@index([moderatorId, createdAt(sort: Desc)])
+}
+
+enum TakedownStatus {
+  RECEIVED
+  UNDER_REVIEW
+  ACTIONED
+  REJECTED
+  WITHDRAWN
+}
+
+model TakedownRequest {
+  id              String         @id @default(uuid())
+  reporterName    String
+  reporterEmail   String
+  reporterRole    String? // OWNER | AGENT | AUTHORIZED
+  novelId         String?
+  chapterId       String?
+  sourceUrl       String?
+  reason          String
+  evidenceUrl     String?
+  status          TakedownStatus @default(RECEIVED)
+  handledById     String?
+  resolutionNotes String?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  resolvedAt      DateTime?
+
+  novel     Novel? @relation(fields: [novelId], references: [id], onDelete: SetNull)
+  handledBy User?  @relation(fields: [handledById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt(sort: Desc)])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  actorId    String?
+  action     String
+  targetType String
+  targetId   String?
+  metadata   Json?
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([action, createdAt(sort: Desc)])
+  @@index([actorId])
+  @@index([targetType, targetId])
+}
+
+// ---------------------------------------------------------------------------
+// Monetization
+// ---------------------------------------------------------------------------
+
+model Plan {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  name        String
+  description String?
+  priceCents  Int
+  currency    String   @default("USD")
+  interval    String   @default("month") // month | year
+  features    Json     @default("[]")
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  subscriptions Subscription[]
+}
+
+enum SubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+  EXPIRED
+}
+
+model Subscription {
+  id                 String             @id @default(uuid())
+  userId             String
+  planId             String
+  status             SubscriptionStatus @default(ACTIVE)
+  provider           String             @default("manual")
+  providerRef        String?
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  cancelAtPeriodEnd  Boolean            @default(false)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  plan Plan @relation(fields: [planId], references: [id], onDelete: Restrict)
+
+  @@index([userId, status])
+  @@index([status, currentPeriodEnd])
+}
+
+enum TransactionType {
+  TIP
+  SUBSCRIPTION
+  ROYALTY
+  PAYOUT
+  REFUND
+}
+
+enum TransactionStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+model Transaction {
+  id          String            @id @default(uuid())
+  userId      String
+  type        TransactionType
+  amountCents Int
+  currency    String            @default("USD")
+  status      TransactionStatus @default(PENDING)
+  reference   String            @unique
+  metadata    Json?
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status])
+}
+
+enum EarningStatus {
+  PENDING
+  AVAILABLE
+  WITHDRAWN
+}
+
+model AuthorEarning {
+  id          String        @id @default(uuid())
+  authorId    String
+  novelId     String?
+  amountCents Int
+  currency    String        @default("USD")
+  source      String        @default("tip") // tip | subscription | royalty
+  status      EarningStatus @default(PENDING)
+  periodStart DateTime?
+  periodEnd   DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  author Author @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([authorId, status])
+}
+
+enum PayoutStatus {
+  REQUESTED
+  APPROVED
+  PAID
+  FAILED
+}
+
+model PayoutRecord {
+  id          String       @id @default(uuid())
+  authorId    String
+  amountCents Int
+  currency    String       @default("USD")
+  status      PayoutStatus @default(REQUESTED)
+  method      String       @default("bank")
+  reference   String?      @unique
+  processedAt DateTime?
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+
+  author Author @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  @@index([authorId, status])
+}

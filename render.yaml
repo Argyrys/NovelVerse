@@ -1,0 +1,66 @@
+# Render Blueprint for NovelVerse
+# https://render.com/docs/blueprint-spec
+#
+# Apply: Render Dashboard → New → Blueprint → pick this repository.
+# Creates a Next.js web service, PostgreSQL and Key Value (Redis).
+#
+# Not included on purpose (the app degrades gracefully without them):
+#  - Meilisearch → unset MEILI_HOST means database-backed search.
+#  - S3/R2 storage → uploads return 503 and the UI falls back to manual URLs.
+#  - The BullMQ worker → search sync runs in-process without it.
+
+databases:
+  - name: novelverse-db
+    databaseName: novelverse
+    user: novelverse
+    plan: free
+    region: oregon
+
+services:
+  - type: redis
+    name: novelverse-redis
+    plan: free
+    region: oregon
+    # BullMQ requires an eviction policy of noeviction.
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+  - type: web
+    name: novelverse
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: pnpm install --frozen-lockfile && pnpm db:generate && pnpm build
+    startCommand: pnpm db:deploy && pnpm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: novelverse-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: novelverse-redis
+          property: connectionString
+      # Public URLs default to RENDER_EXTERNAL_URL; override in the dashboard
+      # if you use a custom domain.
+      - key: BETTER_AUTH_SECRET
+        generateValue: true
+      - key: TRANSLATION_PROVIDER
+        value: mock
+
+# Optional paid worker (search-sync queue) once you outgrow in-process sync:
+#  - type: worker
+#    name: novelverse-workers
+#    runtime: node
+#    plan: starter
+#    buildCommand: pnpm install --frozen-lockfile && pnpm db:generate
+#    startCommand: pnpm workers
+#    envVars:
+#      - key: DATABASE_URL
+#        fromDatabase: { name: novelverse-db, property: connectionString }
+#      - key: REDIS_URL
+#        fromService: { type: redis, name: novelverse-redis, property: connectionString }

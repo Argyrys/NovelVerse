@@ -1,0 +1,83 @@
+﻿name: novelverse
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: novelverse-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: novelverse
+      POSTGRES_PASSWORD: novelverse
+      POSTGRES_DB: novelverse
+    ports:
+      # Override POSTGRES_PORT in .env if 5432 is taken by another project.
+      - ":5432"
+    volumes:
+      - novelverse-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U novelverse -d novelverse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: novelverse-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - novelverse-redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.12
+    container_name: novelverse-meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ""
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_ENV: development
+    ports:
+      - "7700:7700"
+    volumes:
+      - novelverse-meilidata:/meili_data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:7700/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # S3-compatible object storage (local stand-in for Cloudflare R2).
+  # The official minio/minio image was removed from Docker Hub; bitnamilegacy
+  # is used for local dev only. Production uses real R2 (no MinIO required).
+  minio:
+    image: bitnamilegacy/minio:latest
+    container_name: novelverse-minio
+    restart: unless-stopped
+    user: "0:0"
+    environment:
+      MINIO_ROOT_USER: ""
+      MINIO_ROOT_PASSWORD: ""
+      MINIO_DEFAULT_BUCKETS: ":public"
+    ports:
+      - "9000:9000"
+      - "9002:9001"
+    volumes:
+      - novelverse-miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  novelverse-pgdata:
+  novelverse-redisdata:
+  novelverse-meilidata:
+  novelverse-miniodata:

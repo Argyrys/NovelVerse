@@ -1,0 +1,248 @@
+@import "tailwindcss";
+
+/* ---------------------------------------------------------------------------
+   NovelVerse design tokens — premium dark fantasy editorial.
+   Dark is the default theme; `.dark` is applied on <html> and light/sepia
+   themes are scoped to the reader surface.
+--------------------------------------------------------------------------- */
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  /* Brand palette */
+  --background: #0d0f14;
+  --surface: #171a23;
+  --surface-elevated: #202432;
+  --primary: #9b7bff;
+  --secondary: #e5b86b;
+  --foreground: #f4f2fa;
+  --muted-foreground: #a1a5b3;
+  --border: #303443;
+
+  /* Semantic */
+  --destructive: #f87171;
+  --success: #4ade80;
+  --warning: #e5b86b;
+  --primary-foreground: #0d0f14;
+  --ring: rgba(155, 123, 255, 0.55);
+
+  /* Radii + type */
+  --radius: 0.625rem;
+  --nv-shadow-card: 0 1px 0 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px -16px rgba(0, 0, 0, 0.8);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-surface: var(--surface);
+  --color-elevated: var(--surface-elevated);
+  --color-primary: var(--primary);
+  --color-secondary: var(--secondary);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-success: var(--success);
+  --color-warning: var(--warning);
+  --color-primary-foreground: var(--primary-foreground);
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, monospace;
+  --font-display: var(--font-display-face), Georgia, "Times New Roman", serif;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --shadow-card: var(--nv-shadow-card);
+}
+
+@layer base {
+  * {
+    border-color: var(--border);
+  }
+
+  html {
+    color-scheme: dark;
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background-color: color-mix(in srgb, var(--primary) 35%, transparent);
+    color: var(--foreground);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+
+  /* Elegant thin scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: color-mix(in srgb, var(--primary) 55%, var(--border));
+  }
+}
+
+@layer utilities {
+  .text-balance {
+    text-wrap: balance;
+  }
+
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Subtle editorial rule used between sections */
+  .rule-divider {
+    background-image: linear-gradient(
+      to right,
+      transparent,
+      color-mix(in srgb, var(--border) 85%, transparent),
+      transparent
+    );
+    height: 1px;
+  }
+
+  .skeleton-shimmer {
+    background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--foreground) 6%, transparent) 50%,
+      transparent 100%
+    );
+    background-size: 200% 100%;
+    animation: skeleton-shimmer 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes fade-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-in-up {
+  animation: fade-in-up 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ---------------------------------------------------------------------------
+   Rich-text chapter bodies. Chapters are stored as sanitized HTML (Tiptap);
+   older rows are plain text. The reader renders HTML through this scope while
+   inheriting the active font family/size/line-height from the article.
+--------------------------------------------------------------------------- */
+.nv-prose {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.nv-prose > *:first-child {
+  margin-top: 0;
+}
+
+.nv-prose p {
+  margin: 0 0 1.25em;
+}
+
+.nv-prose h1,
+.nv-prose h2,
+.nv-prose h3,
+.nv-prose h4,
+.nv-prose h5,
+.nv-prose h6 {
+  margin: 1.75em 0 0.75em;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.nv-prose h1 { font-size: 1.6em; }
+.nv-prose h2 { font-size: 1.4em; }
+.nv-prose h3 { font-size: 1.25em; }
+
+.nv-prose ul,
+.nv-prose ol {
+  margin: 0 0 1.25em;
+  padding-left: 1.6em;
+}
+
+.nv-prose ul { list-style: disc; }
+.nv-prose ol { list-style: decimal; }
+
+.nv-prose li {
+  margin-bottom: 0.35em;
+}
+
+.nv-prose blockquote {
+  margin: 0 0 1.25em;
+  padding-left: 1em;
+  border-left: 3px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.nv-prose pre {
+  margin: 0 0 1.25em;
+  padding: 0.85em 1em;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 0.88em;
+}
+
+.nv-prose code {
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Menlo, monospace;
+  font-size: 0.9em;
+}
+
+.nv-prose pre code {
+  font-size: inherit;
+}
+
+.nv-prose hr {
+  margin: 2em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
