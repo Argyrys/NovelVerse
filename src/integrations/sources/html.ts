@@ -162,12 +162,30 @@ export function extractFirstElement(
   return null;
 }
 
+/** Extract every non-void element matching the predicate (document order). */
+export function extractAllElements(
+  html: string,
+  match: (tag: TagToken) => boolean,
+  max = 100,
+): Array<{ inner: string; outer: string }> {
+  const results: Array<{ inner: string; outer: string }> = [];
+  let rest = html;
+
+  while (results.length < max) {
+    const found = extractFirstElement(rest, match);
+    if (!found) break;
+    results.push({ inner: found.inner, outer: found.outer });
+    rest = rest.slice(found.token.start + found.outer.length);
+  }
+
+  return results;
+}
+
 /**
  * Remove every element matching the predicate (including its content).
  * Unbalanced markup degrades to removing just the opening tag. Bounded by a
  * guard so malformed pages cannot loop forever.
- */
-export function removeElements(html: string, match: (tag: TagToken) => boolean): string {
+ */export function removeElements(html: string, match: (tag: TagToken) => boolean): string {
   let result = html;
 
   for (let guard = 0; guard < 100; guard++) {

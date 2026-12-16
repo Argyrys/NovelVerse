@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanWorkTitle, createAo3Adapter } from "@/integrations/sources/adapters/ao3";
+import { ao3TagPath, cleanWorkTitle, createAo3Adapter, parseAo3WorkListing } from "@/integrations/sources/adapters/ao3";
 import { languageCode } from "@/integrations/sources/languages";
 import type { FetchLike } from "@/integrations/sources/types";
 import { stripTags } from "@/integrations/sources/html";
@@ -68,6 +68,40 @@ const GATE_HTML = `<!DOCTYPE html>
 function htmlResponse(html: string): Response {
   return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
 }
+
+const LISTING_HTML = `<html><body><ol class="work index group">
+<li id="work_111" class="work blurb group work-111 user-1" role="article">
+  <div class="header module">
+    <h4 class="heading"><a href="/works/111">The Forge</a> by <a rel="author" href="/users/qing-yu/pseuds/Qing%20Yu">Qing Yu</a></h4>
+    <h5 class="fandoms heading"><span class="landmark">Fandoms:</span> <a class="tag" href="/tags/Original%20Work/works">Original Work</a></h5>
+    <ul class="required-tags">
+      <li><a class="help" href="/help/symbols_key"><span class="rating-teen rating" title="Teen And Up Audiences"><span class="text">Teen And Up Audiences</span></span></a></li>
+      <li><a class="help" href="/help/symbols_key"><span class="warning-no warnings" title="No Archive Warnings Apply"><span class="text">No Archive Warnings Apply</span></span></a></li>
+      <li><a class="help" href="/help/symbols_key"><span class="category-slash category" title="M/M"><span class="text">M/M</span></span></a></li>
+      <li><a class="help" href="/help/symbols_key"><span class="complete-no iswip" title="Work in Progress"><span class="text">Work in Progress</span></span></a></li>
+    </ul>
+    <p class="datetime">16 Dec 2026</p>
+  </div>
+  <h6 class="landmark heading">Tags</h6>
+  <ul class="tags commas">
+    <li class="warnings"><strong><a class="tag" href="/tags/No%20Archive%20Warnings%20Apply/works">No Archive Warnings Apply</a></strong></li>
+    <li class="relationships"><a class="tag" href="/tags/Tessa*s*Drago/works">Tessa/Drago</a></li>
+    <li class="freeforms"><a class="tag" href="/tags/Slow%20Burn/works">Slow Burn</a></li>
+  </ul>
+  <h6 class="landmark heading">Summary</h6>
+  <blockquote class="userstuff summary"><p>A blacksmith &amp; a dragon rewrite fate.</p></blockquote>
+  <dl class="stats">
+    <dt class="language">Language:</dt><dd class="language" lang="en">English</dd>
+    <dt class="words">Words:</dt><dd class="words">1,234</dd>
+  </dl>
+</li>
+<li id="work_112" class="work blurb group" role="article">
+  <div class="header module">
+    <h4 class="heading"><a href="/works/112">Embers</a> by <a rel="author" href="/users/anon">Anonymous</a></h4>
+    <ul class="required-tags"><li><a class="help" href="/help/symbols_key"><span class="complete-yes iswip" title="Complete Work"><span class="text">Completed</span></span></a></li></ul>
+  </div>
+</li>
+</ol></body></html>`;
 
 function routedFetch(routes: Array<{ match: RegExp; response: () => Response }>, calls: string[] = []): FetchLike {
   return async (url) => {
@@ -169,5 +203,36 @@ describe("AO3 adapter", () => {
     expect(languageCode("中文")).toBe("zh");
     expect(languageCode(null)).toBeNull();
     expect(cleanWorkTitle("The Dragon's Apprentice | Archive of Our Own")).toBe("The Dragon's Apprentice");
+  });
+
+  it("parses work listing pages into catalog metadata", () => {
+    const items = parseAo3WorkListing(LISTING_HTML, new URL(`${BASE}/tags/M*s*M/works?page=1`));
+
+    expect(items).toHaveLength(2);
+    expect(items[0]).toMatchObject({
+      externalId: "ao3.example:111",
+      title: "The Forge",
+      author: "Qing Yu",
+      language: "en",
+      status: "Work in Progress",
+      url: `${BASE}/works/111`,
+    });
+    expect(items[0].tags).toEqual(
+      expect.arrayContaining([
+        "Teen And Up Audiences",
+        "M/M",
+        "Original Work",
+        "Slow Burn",
+        "Tessa/Drago",
+      ]),
+    );
+    expect(items[0].synopsis).toContain("blacksmith & a dragon");
+    expect(items[1]).toMatchObject({ externalId: "ao3.example:112", status: "Completed" });
+  });
+
+  it("encodes AO3 tag paths", () => {
+    expect(ao3TagPath("M/M")).toBe("M*s*M");
+    expect(ao3TagPath("Gen")).toBe("Gen");
+    expect(ao3TagPath("A B")).toBe("A%20B");
   });
 });

@@ -21,6 +21,7 @@
 
 import {
   collapseWhitespace,
+  extractAllElements,
   extractFirstElement,
   extractLinks,
   findFirstTag,
@@ -396,5 +397,107 @@ export function createAo3Adapter(options: Ao3AdapterOptions = {}): SourceAdapter
         content,
       };
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Work listing (catalog sync)
+// ---------------------------------------------------------------------------
+
+/**
+ * AO3 tag URLs encode punctuation as `*x*` (M/M → M*s*M, A&B → A*a*B).
+ * Everything else is percent-encoded.
+ */
+const AO3_TAG_ESCAPES: Record<string, string> = {
+  "/": "*s*",
+  "&": "*a*",
+  ".": "*d*",
+  "?": "*q*",
+};
+
+export function ao3TagPath(tag: string): string {
+  return tag
+    .trim()
+    .split("")
+    .map((char) => AO3_TAG_ESCAPES[char] ?? encodeURIComponent(char))
+    .join("");
+}
+
+/**
+ * Parse a tag/listing page (`/tags/<tag>/works?page=N`) into work metadata.
+ * AO3 renders each work as `li.work.blurb` with the same fields as a work
+ * header, so catalog entries can be created without visiting each work.
+ */
+export function parseAo3WorkListing(html: string, pageUrl: URL): SourceNovelMetadata[] {
+  const results: SourceNovelMetadata[] = [];
+  const blurbs = extractAllElements(
+    html,
+    (tag) =>
+      tag.name === "li" &&
+      /\bblurb\b/.test(tag.attrs.class ?? "") &&
+      /\bwork\b/.test(tag.attrs.class ?? ""),
+    100,
+  );
+
+  for (const blurb of blurbs) {
+    const parsed = parseBlurb(blurb.inner, pageUrl);
+    if (parsed) results.push(parsed);
+  }
+  return results;
+}
+
+function parseBlurb(html: string, pageUrl: URL): SourceNovelMetadata | null {
+  const links = extractLinks(html, pageUrl);
+  const workLink = links.find((link) => /^\/works\/\d+\/?$/.test(new URL(link.href).pathname));
+  const workId = workLink ? /\/works\/(\d+)/.exec(new URL(workLink.href).pathname)?.[1] : undefined;
+  if (!workLink || !workId) return null;
+
+  const author = links.find((link) => link.attrs.rel === "author")?.text ?? null;
+
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  const addTag = (value: string) => {
+    const text = collapseWhitespace(value);
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) return;
+    seen.add(key);
+    tags.push(text);
+  };
+  for (const link of links) {
+    if (/^\/tags\//.test(new URL(link.href).pathname)) addTag(link.text);
+  }
+  // Rating / warning / category / completion chips ("Explicit", "M/M", ...).
+  for (const match of html.matchAll(/<span class="text">([\s\S]*?)<\/span>/g)) {
+    addTag(stripTags(match[1]));
+  }
+
+  const summary = extractFirstElement(
+    html,
+    (tag) => tag.name === "blockquote" && /\bsummary\b/.test(tag.attrs.class ?? ""),
+  );
+  const languageName = textOfElement(
+    html,
+    (tag) => tag.name === "dd" && /\blanguage\b/.test(tag.attrs.class ?? ""),
+  );
+
+  const status = /class="[^"]*complete-yes/.test(html)
+    ? "Completed"
+    : /class="[^"]*complete-no/.test(html) || /class="[^"]*iswip/.test(html)
+      ? "Work in Progress"
+      : null;
+
+  return {
+    externalId: externalIdFor(pageUrl.hostname, workId),
+    url: new URL(`/works/${workId}`, pageUrl).toString(),
+    title: cleanWorkTitle(workLink.text),
+    altTitle: null,
+    author,
+    synopsis: summary ? stripTags(summary.inner) : "",
+    coverUrl: null,
+    status,
+    language: languageCode(languageName),
+    tags,
+    genres: [],
+    attribution: `${author ?? "Anonymous"} · AO3 (${pageUrl.hostname})`,
   };
 }

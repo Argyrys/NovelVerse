@@ -1,16 +1,21 @@
 /**
  * First-run catalog bootstrap.
  *
- * A freshly deployed database is empty (no genres, no novels), which makes
- * the site look broken. When running on Render (`RENDER=true`) and the novel
- * table is empty, this seeds the taxonomy and imports a handful of popular
- * PUBLIC-DOMAIN books from Project Gutenberg through the Gutendex API.
+ * A freshly deployed database is empty, which makes the site look broken.
+ * When running on Render (`RENDER=true`) this tops the catalog up to
+ * `BOOTSTRAP_CATALOG_TARGET` (default 520) in the background:
+ *
+ *  1. AO3 metadata sync → fanfic entries (EXTERNAL_REFERENCE: metadata,
+ *     attribution and a link; never fanfic text). This is the main content.
+ *  2. Public-domain classics (Project Gutenberg) only when the catalog is
+ *     still empty, so the site always has something readable.
+ *
+ * It is resumable and idempotent: SourceRecord dedupes every imported work,
+ * and each boot continues toward the target until it is reached.
  *
  * Safety:
  *  - opt-out with `BOOTSTRAP_CATALOG=false`, force with `BOOTSTRAP_CATALOG=true`;
- *  - only runs when there are zero novels, so it never touches a populated DB;
- *  - a module-level guard keeps concurrent cold starts from double-importing
- *    (Gutendex imports are also deduped per book id);
+ *  - a module-level guard stops concurrent runs in one process;
  *  - failures are logged, never fatal.
  */
 
@@ -18,6 +23,7 @@ import { prisma } from "@/server/db/prisma";
 import { logger } from "@/server/observability/logger";
 import { slugify } from "@/lib/slug";
 import { GENRES, TAGS } from "@/modules/novels/taxonomy";
+import { syncAo3Catalog } from "@/modules/imports/ao3-catalog";
 import {
   importCuratedGutenbergCatalog,
   syncGutendexCatalog,
@@ -30,6 +36,12 @@ export function catalogBootstrapEnabled(env: NodeJS.ProcessEnv = process.env): b
   if (env.BOOTSTRAP_CATALOG === "false") return false;
   if (env.BOOTSTRAP_CATALOG === "true") return true;
   return env.RENDER === "true";
+}
+
+/** Catalog size the bootstrap aims for (default 520: "more than 500"). */
+export function catalogTarget(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number.parseInt(env.BOOTSTRAP_CATALOG_TARGET ?? "520", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 520;
 }
 
 /** Upsert the default genre/tag taxonomy (idempotent). */
@@ -69,44 +81,66 @@ export async function maybeBootstrapCatalog(env: NodeJS.ProcessEnv = process.env
   running = true;
 
   try {
-    if ((await prisma.novel.count()) > 0) return IDLE;
+    const target = catalogTarget(env);
+    const before = await prisma.novel.count();
+    if (before >= target) return IDLE;
 
     await ensureTaxonomy();
-    // Re-check after the taxonomy work: another instance may have started.
-    if ((await prisma.novel.count()) > 0) return IDLE;
 
-    const parsed = Number.parseInt(env.BOOTSTRAP_CATALOG_LIMIT ?? "12", 10);
-    const limit = Number.isFinite(parsed) ? Math.min(Math.max(parsed, 1), 50) : 12;
-
-    let result: ImportCatalogResult;
+    // 1) Fanfic metadata (AO3) — the main catalog content.
+    let ao3 = { imported: 0, skipped: 0, failed: 0 };
     try {
-      result = await syncGutendexCatalog({ limit, maxChapters: 40, delayMs: 750 });
+      const delay = Number.parseInt(env.AO3_FETCH_DELAY_MS ?? "15000", 10);
+      const maxPages = Number.parseInt(env.AO3_CATALOG_MAX_PAGES ?? "40", 10);
+      const result = await syncAo3Catalog({
+        targetCount: target,
+        existingCount: before,
+        delayMs: Number.isFinite(delay) ? delay : 15_000,
+        maxPages: Number.isFinite(maxPages) ? maxPages : 40,
+      });
+      ao3 = { imported: result.imported, skipped: result.skipped, failed: result.failed };
     } catch (err) {
-      // Gutendex can be slow/unreachable from some hosts; fall through to
-      // the direct gutenberg.org fallback instead of giving up.
-      logger.warn("gutendex_bootstrap_failed", {
+      logger.warn("ao3_bootstrap_failed", {
         error: err instanceof Error ? err.message : String(err),
       });
-      result = { imported: 0, skipped: 0, failed: 0, novelIds: [] };
     }
 
-    if (result.imported === 0 && result.skipped === 0) {
-      const fallback = await importCuratedGutenbergCatalog({ limit, maxChapters: 40, delayMs: 750 });
-      result = {
-        imported: fallback.imported,
-        skipped: fallback.skipped,
-        failed: result.failed + fallback.failed,
-        novelIds: fallback.novelIds,
-      };
+    // 2) Public-domain classics, only while the catalog is still empty.
+    let publicDomain: ImportCatalogResult = { imported: 0, skipped: 0, failed: 0, novelIds: [] };
+    if ((await prisma.novel.count()) === 0) {
+      try {
+        publicDomain = await syncGutendexCatalog({ limit: 12, maxChapters: 40, delayMs: 750 });
+      } catch (err) {
+        logger.warn("gutendex_bootstrap_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (publicDomain.imported === 0 && publicDomain.skipped === 0) {
+        const fallback = await importCuratedGutenbergCatalog({ limit: 12, maxChapters: 40, delayMs: 750 });
+        publicDomain = {
+          imported: fallback.imported,
+          skipped: fallback.skipped,
+          failed: publicDomain.failed + fallback.failed,
+          novelIds: fallback.novelIds,
+        };
+      }
     }
 
     logger.info("catalog_bootstrap_complete", {
-      imported: result.imported,
-      skipped: result.skipped,
-      failed: result.failed,
+      ao3Imported: ao3.imported,
+      ao3Skipped: ao3.skipped,
+      ao3Failed: ao3.failed,
+      publicDomainImported: publicDomain.imported,
+      publicDomainSkipped: publicDomain.skipped,
+      publicDomainFailed: publicDomain.failed,
     });
 
-    return { ran: true, imported: result.imported, skipped: result.skipped, failed: result.failed };
+    return {
+      ran: true,
+      imported: ao3.imported + publicDomain.imported,
+      skipped: ao3.skipped + publicDomain.skipped,
+      failed: ao3.failed + publicDomain.failed,
+    };
   } finally {
     running = false;
   }

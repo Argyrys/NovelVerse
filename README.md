@@ -219,6 +219,11 @@ Notes:
 
 - `BETTER_AUTH_URL` / `NEXT_PUBLIC_SITE_URL` default to Render's
   `RENDER_EXTERNAL_URL`; set them only for a custom domain.
+- On boot the app tops the catalog up to `BOOTSTRAP_CATALOG_TARGET`
+  (default 520): AO3 work metadata as external references (mainly fanfics),
+  plus public-domain classics only while the catalog is empty. It is
+  resumable across restarts and never stores fanfic chapter text without
+  rights. Disable with `BOOTSTRAP_CATALOG=false`.
 - Meilisearch, S3/R2 uploads and the BullMQ worker are not in the blueprint:
   the app degrades gracefully without them (database search fallback,
   manual cover URLs, in-process search sync).

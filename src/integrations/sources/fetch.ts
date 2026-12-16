@@ -99,6 +99,14 @@ export async function fetchHtmlPage(
     }
 
     if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("retry-after");
+        throw new SourceError(
+          `Source rate limited the request${retryAfter ? ` (retry after ${retryAfter}s)` : ""}.`,
+          429,
+          "SOURCE_RATE_LIMITED",
+        );
+      }
       throw new SourceError(
         `Source responded with HTTP ${response.status}.`,
         response.status === 404 ? 404 : 502,
