@@ -8,41 +8,68 @@
  * rights-gated importer in src/modules/sources handles authorized text).
  *
  * AO3 is donor-funded and rate limits aggressively, so pages are fetched
- * sequentially with a long delay (AO3_FETCH_DELAY_MS, default 20s) and the
+ * sequentially with a long delay (AO3_FETCH_DELAY_MS, default 15s) and the
  * sync stops cleanly on a 429. Progress is resumable: SourceRecord dedupes
  * per work, so the next run continues where this one stopped.
+ *
+ * Several official AO3 front-ends exist; because some are unreachable from
+ * some networks (datacenter egress), the sync tries them in order and pins
+ * the first one that answers.
  */
 
 import { prisma } from "@/server/db/prisma";
 import { logger } from "@/server/observability/logger";
-import { slugify } from "@/lib/slug";
-import { uniqueNovelSlug } from "@/modules/novels/authoring";
-import { enqueueNovelSync } from "@/server/queues/search-sync";
-import { parseAo3WorkListing, ao3TagPath } from "@/integrations/sources/adapters/ao3";
+import { ao3TagPath, parseAo3WorkListing } from "@/integrations/sources/adapters/ao3";
 import {
   fetchHtmlPage,
   hostAllowlist,
   normalizeHttpBaseUrl,
   parseHostList,
 } from "@/integrations/sources/fetch";
-import { SourceError, type FetchLike, type SourceNovelMetadata } from "@/integrations/sources/types";
-import {
-  buildNovelDescription,
-  buildSynopsis,
-  clampText,
-  detectAdult,
-  detectOriginalLanguage,
-  mapSourceStatus,
-  partitionTaxonomy,
-  uniqueBySlug,
-} from "@/modules/sources/mapping";
+import { SourceError, type FetchLike } from "@/integrations/sources/types";
+import { persistExternalReference } from "@/modules/sources/external-catalog";
 
 const DEFAULT_BASE_URL = "https://archiveofourown.org";
+/** Official AO3 front-ends (the site advertises these as permitted hosts). */
+const DEFAULT_MIRRORS = [
+  "https://archiveofourown.org",
+  "https://archiveofourown.gay",
+  "https://ao3.org",
+  "https://archiveofourown.com",
+  "https://archiveofourown.net",
+  "https://archive.transformativeworks.org",
+];
 const DEFAULT_TAGS = ["M/M", "F/F", "F/M", "Gen", "Multi", "Other"];
 const DEFAULT_DELAY_MS = 15_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Official front-ends to try, primary first, deduplicated by origin. */
+function candidateBases(): URL[] {
+  const configured = [
+    process.env.AO3_BASE_URL ?? DEFAULT_BASE_URL,
+    ...(process.env.AO3_MIRRORS ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean),
+    ...DEFAULT_MIRRORS,
+  ];
+
+  const seen = new Set<string>();
+  const bases: URL[] = [];
+  for (const raw of configured) {
+    try {
+      const url = normalizeHttpBaseUrl(raw);
+      if (seen.has(url.origin)) continue;
+      seen.add(url.origin);
+      bases.push(url);
+    } catch {
+      // Ignore malformed mirror entries.
+    }
+  }
+  return bases;
 }
 
 export async function ensureAo3CatalogSource() {
@@ -60,122 +87,6 @@ export async function ensureAo3CatalogSource() {
       rateLimitPerMinute: 10,
     },
   });
-}
-
-async function persistExternalReference(
-  sourceId: string,
-  metadata: SourceNovelMetadata,
-  knownGenres: ReadonlyArray<{ id: string; slug: string }>,
-): Promise<{ id: string } | null> {
-  const existing = await prisma.sourceRecord.findUnique({
-    where: {
-      sourceId_externalId_kind: { sourceId, externalId: metadata.externalId, kind: "novel" },
-    },
-  });
-  if (existing) return null;
-
-  const taxonomy = partitionTaxonomy(
-    [...metadata.genres, ...metadata.tags],
-    new Set(knownGenres.map((genre) => genre.slug)),
-  );
-  const genreRows = knownGenres.filter((genre) =>
-    taxonomy.genres.some((name) => slugify(name) === genre.slug),
-  );
-  const tagNames = uniqueBySlug(taxonomy.tags);
-
-  const title = clampText(metadata.title, 200);
-  const slug = await uniqueNovelSlug(title);
-  const now = new Date();
-  const payload = {
-    title,
-    author: metadata.author,
-    url: metadata.url,
-    tags: metadata.tags.slice(0, 50),
-    status: metadata.status,
-    language: metadata.language,
-    externalReference: true,
-  };
-
-  const novel = await prisma.$transaction(
-    async (tx) => {
-      const created = await tx.novel.create({
-        data: {
-          title,
-          slug,
-          synopsis: buildSynopsis({
-            synopsis: metadata.synopsis,
-            sourceName: "AO3",
-            author: metadata.author,
-          }),
-          description: buildNovelDescription({
-            sourceName: "AO3",
-            sourceUrl: metadata.url,
-            author: metadata.author,
-            attribution: metadata.attribution,
-            storedChapterText: false,
-          }),
-          origin: "EXTERNAL_REFERENCE",
-          status: mapSourceStatus(metadata.status),
-          visibility: "PUBLIC",
-          language: metadata.language ?? "en",
-          originalLanguage: detectOriginalLanguage([...metadata.genres, ...metadata.tags]),
-          isAdult: detectAdult([...metadata.genres, ...metadata.tags, title]),
-          sourceUrl: metadata.url,
-          publishedAt: now,
-          genres:
-            genreRows.length > 0
-              ? { create: genreRows.map((genre) => ({ genre: { connect: { id: genre.id } } })) }
-              : undefined,
-          tags:
-            tagNames.length > 0
-              ? {
-                  create: tagNames.map((name) => ({
-                    tag: {
-                      connectOrCreate: {
-                        where: { slug: slugify(name) },
-                        create: { name, slug: slugify(name) },
-                      },
-                    },
-                  })),
-                }
-              : undefined,
-        },
-      });
-
-      await tx.sourceRecord.create({
-        data: { sourceId, externalId: metadata.externalId, kind: "novel", payload },
-      });
-
-      await tx.novelSource.create({
-        data: {
-          novelId: created.id,
-          sourceId,
-          sourceNovelId: metadata.externalId,
-          sourceUrl: metadata.url,
-          attribution: metadata.attribution,
-          permissionKey: "metadata",
-          lastSyncedAt: now,
-        },
-      });
-
-      await tx.importRecord.create({
-        data: {
-          sourceId,
-          novelId: created.id,
-          type: "METADATA_ONLY",
-          status: "COMPLETED",
-          rightsConfirmed: false,
-          stats: { url: metadata.url },
-        },
-      });
-
-      return created;
-    },
-    { timeout: 30_000, maxWait: 10_000 },
-  );
-
-  void enqueueNovelSync(novel.id).catch(() => undefined);
-  return { id: novel.id };
 }
 
 export type SyncAo3CatalogOptions = {
@@ -200,12 +111,48 @@ export type SyncAo3CatalogResult = {
 export async function syncAo3Catalog(
   options: SyncAo3CatalogOptions,
 ): Promise<SyncAo3CatalogResult> {
-  const base = normalizeHttpBaseUrl(process.env.AO3_BASE_URL ?? DEFAULT_BASE_URL);
-  const allowedHosts = hostAllowlist(base, parseHostList(process.env.AO3_EXTRA_HOSTS));
+  const bases = candidateBases();
+  const allowedHosts = hostAllowlist(bases[0], [
+    ...bases.map((candidate) => candidate.hostname),
+    ...parseHostList(process.env.AO3_EXTRA_HOSTS),
+  ]);
   const fetchImpl = options.fetchImpl ?? fetch;
   const tags = options.tags && options.tags.length > 0 ? options.tags : DEFAULT_TAGS;
   const delayMs = options.delayMs ?? Number(process.env.AO3_FETCH_DELAY_MS ?? DEFAULT_DELAY_MS);
   const maxPages = options.maxPages ?? 40;
+
+  let activeBase: URL | null = null;
+
+  /** Fetch a listing page, trying mirrors until one answers (then pinning it). */
+  const fetchListing = async (tag: string, page: number): Promise<{ html: string; url: URL }> => {
+    const targets = activeBase ? [activeBase] : bases;
+    let lastError: unknown = null;
+
+    for (const baseUrl of targets) {
+      const listingUrl = new URL(`/tags/${ao3TagPath(tag)}/works`, baseUrl);
+      listingUrl.searchParams.set("page", String(page));
+
+      try {
+        const fetched = await fetchHtmlPage(
+          listingUrl,
+          {
+            fetch: fetchImpl,
+            userAgent: process.env.SOURCE_USER_AGENT?.trim() || undefined,
+            timeoutMs: 20_000,
+          },
+          { allowedHosts, maxBytes: 10_000_000 },
+        );
+        activeBase = baseUrl;
+        return { html: fetched.html, url: listingUrl };
+      } catch (err) {
+        lastError = err;
+        // Rate limiting is a real answer from AO3: stop instead of hopping.
+        if (err instanceof SourceError && err.httpStatus === 429) throw err;
+      }
+    }
+
+    throw lastError ?? new SourceError("No AO3 mirror responded.", 502, "SOURCE_FETCH_FAILED");
+  };
 
   const source = await ensureAo3CatalogSource();
   const knownGenres = await prisma.genre.findMany({ select: { id: true, slug: true } });
@@ -224,38 +171,28 @@ export async function syncAo3Catalog(
     if (existing + result.imported >= options.targetCount) break;
 
     const tag = tags[pageIndex % tags.length];
-    const page = Math.floor(pageIndex / tags.length) + 1;
-    const listingUrl = new URL(`/tags/${ao3TagPath(tag)}/works`, base);
-    listingUrl.searchParams.set("page", String(page));
+    const pageNumber = Math.floor(pageIndex / tags.length) + 1;
 
-    let html: string;
+    let listing: { html: string; url: URL };
     try {
-      const fetched = await fetchHtmlPage(
-        listingUrl,
-        {
-          fetch: fetchImpl,
-          userAgent: process.env.SOURCE_USER_AGENT?.trim() || undefined,
-          timeoutMs: 30_000,
-        },
-        { allowedHosts, maxBytes: 10_000_000 },
-      );
-      html = fetched.html;
+      listing = await fetchListing(tag, pageNumber);
       result.pagesFetched += 1;
     } catch (err) {
       if (err instanceof SourceError && err.httpStatus === 429) {
         result.stoppedReason = "rate_limited";
-        logger.warn("ao3_catalog_rate_limited", { url: listingUrl.toString() });
+        logger.warn("ao3_catalog_rate_limited", { tag, page: pageNumber });
       } else {
         result.stoppedReason = "fetch_failed";
         logger.warn("ao3_catalog_fetch_failed", {
-          url: listingUrl.toString(),
+          tag,
+          page: pageNumber,
           error: err instanceof Error ? err.message : String(err),
         });
       }
       break;
     }
 
-    const items = parseAo3WorkListing(html, listingUrl);
+    const items = parseAo3WorkListing(listing.html, listing.url);
     if (items.length === 0) {
       result.stoppedReason = "empty_listing";
       break;
@@ -264,7 +201,32 @@ export async function syncAo3Catalog(
     for (const metadata of items) {
       if (existing + result.imported >= options.targetCount) break;
       try {
-        const created = await persistExternalReference(source.id, metadata, knownGenres);
+        const created = await persistExternalReference(
+          {
+            sourceId: source.id,
+            sourceName: "AO3",
+            externalId: metadata.externalId,
+            sourceUrl: metadata.url,
+            title: metadata.title,
+            author: metadata.author,
+            synopsis: metadata.synopsis,
+            status: metadata.status,
+            language: metadata.language,
+            rawTags: [...metadata.genres, ...metadata.tags],
+            attribution: metadata.attribution,
+            payload: {
+              title: metadata.title,
+              author: metadata.author,
+              url: metadata.url,
+              tags: metadata.tags.slice(0, 50),
+              status: metadata.status,
+              language: metadata.language,
+              externalReference: true,
+            },
+          },
+          knownGenres,
+        );
+
         if (created) {
           result.imported += 1;
           result.novelIds.push(created.id);

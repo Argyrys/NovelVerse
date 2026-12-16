@@ -24,6 +24,7 @@ import { logger } from "@/server/observability/logger";
 import { slugify } from "@/lib/slug";
 import { GENRES, TAGS } from "@/modules/novels/taxonomy";
 import { syncAo3Catalog } from "@/modules/imports/ao3-catalog";
+import { syncFictionLiveCatalog } from "@/modules/imports/fictionlive-catalog";
 import {
   importCuratedGutenbergCatalog,
   syncGutendexCatalog,
@@ -105,7 +106,23 @@ export async function maybeBootstrapCatalog(env: NodeJS.ProcessEnv = process.env
       });
     }
 
-    // 2) Public-domain classics, only while the catalog is still empty.
+    // 2) Fiction.live metadata when AO3 could not reach the target.
+    let fictionLive = { imported: 0, skipped: 0, failed: 0 };
+    if ((await prisma.novel.count()) < target) {
+      try {
+        const result = await syncFictionLiveCatalog({
+          targetCount: target,
+          existingCount: await prisma.novel.count(),
+        });
+        fictionLive = { imported: result.imported, skipped: result.skipped, failed: result.failed };
+      } catch (err) {
+        logger.warn("fictionlive_bootstrap_failed", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // 3) Public-domain classics, only while the catalog is still empty.
     let publicDomain: ImportCatalogResult = { imported: 0, skipped: 0, failed: 0, novelIds: [] };
     if ((await prisma.novel.count()) === 0) {
       try {
@@ -130,6 +147,9 @@ export async function maybeBootstrapCatalog(env: NodeJS.ProcessEnv = process.env
       ao3Imported: ao3.imported,
       ao3Skipped: ao3.skipped,
       ao3Failed: ao3.failed,
+      fictionLiveImported: fictionLive.imported,
+      fictionLiveSkipped: fictionLive.skipped,
+      fictionLiveFailed: fictionLive.failed,
       publicDomainImported: publicDomain.imported,
       publicDomainSkipped: publicDomain.skipped,
       publicDomainFailed: publicDomain.failed,
@@ -137,9 +157,9 @@ export async function maybeBootstrapCatalog(env: NodeJS.ProcessEnv = process.env
 
     return {
       ran: true,
-      imported: ao3.imported + publicDomain.imported,
-      skipped: ao3.skipped + publicDomain.skipped,
-      failed: ao3.failed + publicDomain.failed,
+      imported: ao3.imported + fictionLive.imported + publicDomain.imported,
+      skipped: ao3.skipped + fictionLive.skipped + publicDomain.skipped,
+      failed: ao3.failed + fictionLive.failed + publicDomain.failed,
     };
   } finally {
     running = false;
